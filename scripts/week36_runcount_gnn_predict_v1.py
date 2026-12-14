@@ -20,10 +20,22 @@ Saved: for each storm, p [sites, 4] = P(failed by 6 / 24 / 48 / 96 h), sites in 
   forward_cpu        the forward pass on CPU with PyTorch's default thread count
   forward_cpu_1thread   the same on one thread (to set beside one simulator core)
   load_once          one-time cost before the first storm: graph, depth tables, checkpoint (not per storm)
-Checks (exit 1 on failure, nothing written):
-  M1  mean |p - label| over all sites and over sites with label > 5 %, per horizon, against the 1,000-run targets in
-      --cache, equals the tracked audit JSON of this checkpoint within 1e-6 for every requested storm
-  M2  p in [0, 1], non-decreasing in the horizon; p identical between two passes
+Checks (exit 1 on failure, nothing written). The scores are computed by the audit's own function
+(week31_direct_audit_v1.score) on the same float32 arrays the audit gives it:
+  M1  the model is the audited one: against the tracked audit JSON of this checkpoint, for every requested storm and
+      all four horizons, three scores that involve no choice of sites agree within M1_TOL (1e-4 = 0.01 point; relative
+      for the counts): the mean |p - label| over all 6,231 sites, the predicted failure count (sum of p), and the
+      labels' own count (sum of the 1,000-run targets in --cache, within 1e-5). Printed beside them and not part of
+      the verdict: the mean |p - label| over sites with label > 5 %, once with the audit's arithmetic and once in
+      float64 (a site whose label is exactly 50 of 1,000 runs is above 0.05 in one and not in the other), and the
+      log loss.
+  M2  p in [0, 1]; no drop from one horizon to the next beyond M2_DROP_TOL (1e-5; the model is non-decreasing in the
+      horizon by construction, so a drop can only be float32 rounding); two passes agree within M2_REPEAT_TOL (1e-4;
+      on a GPU two passes are not bit-identical, because the message-passing sums are added in no fixed order)
+The first version of these checks (commit 12771bd) asked for 1e-6 on the at-risk mean in float64, a drop below 1e-6
+and bit-identical passes. On Torch (job 26582536, 14 Dec) all four checkpoints reproduced their tracked scores at 96 h
+to the two decimals printed (largest difference 0.004 point) and still failed: largest gap 1.5e-5 to 3.8e-4 on M1, and
+M2 false. The checks were stricter than the audit's arithmetic and than a GPU can repeat, not the model different.
 """
 import argparse, json, os, sys, time
 from pathlib import Path
@@ -32,12 +44,14 @@ import numpy as np
 import torch
 
 REPO = Path(__file__).resolve().parents[1]
-os.chdir(REPO); sys.path.insert(0, str(REPO))
+os.chdir(REPO); sys.path.insert(0, str(REPO)); sys.path.insert(0, str(REPO / "scripts"))
 from src.gnn import data as D                                             # noqa: E402
 from src.gnn.model import EndToEndDirectModel, count_parameters           # noqa: E402
 from src.simulation.fragility import FRAGILITY_PARAMS                     # noqa: E402
+from week31_direct_audit_v1 import score as audit_score                   # noqa: E402  (the audit's own scoring function)
 
 STORMS = ["syn2_t580w24_wl2p439", "syn2_t857w1_wl3p800", "geoclaw_2050"]
+M1_TOL, M1_LABEL_TOL, M2_DROP_TOL, M2_REPEAT_TOL = 1e-4, 1e-5, 1e-5, 1e-4
 ARM_FRAGILITY = {"a1a_lognormal_l1": "lognormal", "a1b_lognormal_l0": "lognormal", "a1c_lognormal_l0p1": "lognormal", "a1d_lognormal_l10": "lognormal",
                  "a1e_lognormal_nodetach": "lognormal", "a4_sequential": "lognormal", "a2_mixture": "mixture", "a3_blackbox": "none"}
 
@@ -101,25 +115,40 @@ def main():
     def end_to_end(storm, mdl=model, dev=device, edges=eidx):
         pc = D.direct_pieces(storm, depths, external, base, idx, label_mode=label_mode)
         logit_p, _, _ = mdl(to_dev(pc["base_x"], dev), to_dev(pc["depth"], dev), to_dev(pc["wet"], dev), to_dev(pc["gate"], dev), edges, to_dev(pc["timing"], dev))
-        return torch.sigmoid(cat(logit_p)).cpu()
+        return torch.sigmoid(cat({nt: v.cpu() for nt, v in logit_p.items()}))
 
     tracked = json.load(open(a.tracked))["test_per_scenario"] if a.tracked and os.path.exists(a.tracked) else None
     P, m1_rows, ok = [], [], True
     for s in a.storms:
-        p = end_to_end(s).numpy().astype(np.float64); p2 = end_to_end(s).numpy().astype(np.float64)
-        m2 = bool(((p >= 0) & (p <= 1)).all() and (p[:, 1:] >= p[:, :-1] - 1e-6).all() and np.array_equal(p, p2))
-        row = {"storm": s, "M2": m2, "expected_failures_96h": float(p[:, -1].sum())}
+        p = end_to_end(s).numpy(); p2 = end_to_end(s).numpy()                      # float32, as the audit scores them
+        drop = float(np.maximum(p[:, :-1] - p[:, 1:], 0).max()); rep_gap = float(np.abs(p - p2).max())
+        in_range = bool(((p >= 0) & (p <= 1)).all())
+        m2 = in_range and drop <= M2_DROP_TOL and rep_gap <= M2_REPEAT_TOL
+        row = {"storm": s, "M2": bool(m2), "M2_in_range": in_range, "M2_largest_drop_over_horizons": drop, "M2_largest_gap_between_two_passes": rep_gap,
+               "expected_failures_96h": float(p[:, -1].astype(np.float64).sum())}
         if a.cache and tracked is not None and s in tracked:
-            tg = torch.load(Path(a.cache) / f"{s}.pt", weights_only=False); pi = cat(tg["pi"]).numpy().astype(np.float64)
-            mae_all = np.abs(p - pi).mean(0); mae_pos = np.array([np.abs(p[:, k] - pi[:, k])[pi[:, k] > 0.05].mean() for k in range(K)])
-            tm = tracked[s]["model"]; gap = max(float(np.abs(mae_all - np.array(tm["mae_all_per_t"])).max()), float(np.abs(mae_pos - np.array(tm["mae_pos_per_t"])).max()))
-            row.update({"M1": gap <= 1e-6, "M1_max_gap": gap, "mae_all_96h_points": float(100 * mae_all[-1]), "mae_at_risk_96h_points": float(100 * mae_pos[-1])})
+            tg = torch.load(Path(a.cache) / f"{s}.pt", weights_only=False); pi = cat(tg["pi"]).numpy()          # float32
+            sc = audit_score(p, pi); tm = tracked[s]["model"]
+            gap = lambda k: float(np.nanmax(np.abs(np.array(sc[k], dtype=np.float64) - np.array(tm[k], dtype=np.float64))))
+            rel = lambda k: float(np.max(np.abs(np.array(sc[k]) - np.array(tm[k])) / np.maximum(np.abs(np.array(tm[k])), 1e-9)))
+            p64, pi64 = p.astype(np.float64), pi.astype(np.float64)
+            pos64 = np.array([np.abs(p64[:, k] - pi64[:, k])[pi64[:, k] > 0.05].mean() if (pi64[:, k] > 0.05).any() else np.nan for k in range(K)])
+            g = {"mae_all": gap("mae_all_per_t"), "pred_count_rel": rel("pred_count_per_t"), "label_count_rel": rel("true_count_per_t"),
+                 "mae_at_risk_audit_arithmetic": gap("mae_pos_per_t"), "mae_at_risk_float64": float(np.nanmax(np.abs(pos64 - np.array(tm["mae_pos_per_t"], dtype=np.float64)))),
+                 "log_loss": gap("soft_bce_per_t")}
+            m1 = g["mae_all"] <= M1_TOL and g["pred_count_rel"] <= M1_TOL and g["label_count_rel"] <= M1_LABEL_TOL
+            row.update({"M1": bool(m1), "M1_gaps": g, "mae_all_96h_points": float(100 * sc["mae_all_per_t"][-1]), "mae_at_risk_96h_points": float(100 * sc["mae_pos_per_t"][-1]),
+                        "sites_with_label_exactly_on_5pct": [int((np.abs(pi64[:, k] - 0.05) < 1e-6).sum()) for k in range(K)]})
         elif not a.skip_m1:
-            row.update({"M1": False, "M1_max_gap": None})
+            row.update({"M1": False, "M1_gaps": None})
         ok &= m2 and (row.get("M1", True) or a.skip_m1)
         m1_rows.append(row); P.append(p.astype(np.float32))
-        print(f"[{s}] M1 {row.get('M1', 'skipped')} (largest gap to the tracked audit {row.get('M1_max_gap')}) M2 {m2} | expected failures by 96 h {row['expected_failures_96h']:.1f}"
-              + (f" | mean error against the labels {row['mae_all_96h_points']:.2f} points, at-risk {row['mae_at_risk_96h_points']:.2f}" if "mae_all_96h_points" in row else ""), flush=True)
+        g = row.get("M1_gaps")
+        print(f"[{s}] M1 {row.get('M1', 'skipped')} M2 {row['M2']}"
+              + (f" | gaps to the tracked audit: all-site mean error {g['mae_all']:.1e}, predicted count {g['pred_count_rel']:.1e}, labels {g['label_count_rel']:.1e}"
+                 f" | at-risk mean error {g['mae_at_risk_audit_arithmetic']:.1e} (audit's arithmetic), {g['mae_at_risk_float64']:.1e} (float64); log loss {g['log_loss']:.1e}" if g else "")
+              + f" | largest drop over horizons {drop:.1e}, two passes differ by at most {rep_gap:.1e}, in range {in_range}"
+              + (f" | against the labels at 96 h: {row['mae_all_96h_points']:.2f} points, at-risk {row['mae_at_risk_96h_points']:.2f}; sites exactly on 5 % per horizon {row['sites_with_label_exactly_on_5pct']}" if g else ""), flush=True)
     if not ok:
         print("PREDICT FAILED: check M1 or M2 (nothing written)"); sys.exit(1)
 

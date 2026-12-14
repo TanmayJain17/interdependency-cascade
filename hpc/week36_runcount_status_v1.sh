@@ -17,7 +17,7 @@ for M in static arrival; do
   grep -h "CHUNK OK" logs/runcount-v1-"${P}"_*.out 2>/dev/null | grep "mode=$M" | sed -E 's/.*\(([0-9.]+) s per run.*/\1/' | sort -n | awk -v m="$M" '{a[NR]=$1} END {if (NR) printf "   %s: %s / %s / %s (%d tasks)\n", m, a[1], a[int((NR+1)/2)], a[NR], NR}'
 done
 echo "-- surrogate: $(cat logs/runcount-gnn-"${N}"_*.out 2>/dev/null | grep -c 'PREDICT OK') of 4 ok"
-grep -hE "^\[syn|^\[geoclaw|^timings|PREDICT (OK|FAILED)" logs/runcount-gnn-"${N}"_*.out 2>/dev/null | cut -c1-230
+grep -hE "^\[syn|^\[geoclaw|^timings|PREDICT (OK|FAILED)" logs/runcount-gnn-"${N}"_*.out 2>/dev/null | cut -c1-420
 echo "-- analysis:"; grep -hE "^  R[0-9]|RUN-COUNT ANALYSIS OK|packed:" logs/runcount-analysis-"${A}".out 2>/dev/null | cut -c1-300
 echo "-- problems (first 12 lines):"
 grep -hE "STOP|GATE FAIL|\[gate\] FAIL|FAIL  |Traceback|Error:|CANCELLED|TIME LIMIT|oom-kill|PREDICT FAILED" logs/runcount-v1-"${G}"_*.out logs/runcount-v1-"${S}"_*.out \
